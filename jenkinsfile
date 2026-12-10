@@ -1,0 +1,231 @@
+pipeline {
+
+    agent any
+
+    tools {
+        nodejs 'nodejs'
+    }
+
+    stages {
+        
+        stage('Cleaning Workspace') {
+            steps {
+                cleanWs()
+            }
+        }
+        stage('Pre-Build Cleanup') {
+            steps {
+            sh '''
+            echo "Stopping old HOTSTAR container..."
+            docker rm -f hotstar || true
+            echo "Removing old HOTSTAR image..."
+            docker rmi rutvikg/hotstar:latest || true
+            echo "Cleaning unused Docker images..."
+            docker image prune -af
+            echo "Cleaning Docker build cache..."
+            docker builder prune -af
+            echo "Checking disk space..."
+            df -h
+        '''
+    }
+}
+        stage('Cloning Code') {
+            steps {
+                git branch: 'main',
+                    credentialsId: 'github-token',
+                    url: 'git@github.com:Rutvikgalale/Hotstar.git'
+            }
+        }
+
+        stage('Debug Scanner') {
+            steps {
+                script {
+                    def SCANNER_HOME = tool 'sonar-scanner'
+
+                    echo "SCANNER_HOME=${SCANNER_HOME}"
+
+                    sh """
+                        ls -ltr ${SCANNER_HOME}
+                        ls -ltr ${SCANNER_HOME}/bin
+                        ${SCANNER_HOME}/bin/sonar-scanner --version
+                    """
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                script {
+                    def SCANNER_HOME = tool 'sonar-scanner'
+
+                    withSonarQubeEnv('sonar-server') {
+                        sh """
+                            ${SCANNER_HOME}/bin/sonar-scanner \
+                            -Dsonar.projectName=Hotstar \
+                            -Dsonar.projectKey=Hotstar \
+                            -Dsonar.sources=. \
+                            -Dsonar.exclusions=**/node_modules/**,**/build/**,**/dist/**,**/coverage/**
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+    steps {
+        timeout(time: 5, unit: 'MINUTES') {
+            script {
+                def qg = waitForQualityGate(
+                    abortPipeline: false,
+                    credentialsId: 'sonar'
+                )
+
+                echo "Quality Gate Status: ${qg.status}"
+            }
+        }
+    }
+}
+
+        stage('Install Dependencies') {
+            steps {
+                sh 'npm install'
+            }
+        }
+
+        stage('TRIVY FS SCAN') {
+            steps {
+                sh 'trivy fs . > trivyfs.txt'
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                sh '''
+                    docker build -t rutvikg/hotstar:latest .
+                '''
+            }
+        }
+
+        stage('TRIVY IMAGE SCAN') {
+            steps {
+                sh '''
+                    trivy image rutvikg/hotstar:latest > trivyimage.txt
+                '''
+            }
+        }
+
+        stage('Docker Push') {
+            steps {
+                script {
+                    withCredentials([
+                        usernamePassword(
+                            credentialsId: 'docker-cred',
+                            usernameVariable: 'DOCKER_USER',
+                            passwordVariable: 'DOCKER_PASS'
+                        )
+                    ]) {
+                        sh '''
+                            echo "$DOCKER_PASS" | docker login -u "$DOCKER_USER" --password-stdin
+
+                            docker push rutvikg/hotstar:latest
+
+                            docker logout
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Stop Old Container') {
+            steps {
+                sh '''
+                    docker rm -f hotstar || true
+                '''
+            }
+        }
+
+        stage('Deploy to Container') {
+            steps {
+                sh '''
+                    docker run -d \
+                    --name hotstar \
+                    -p 3000:3000 \
+                    rutvikg/hotstar:latest
+                '''
+            }
+        }
+
+        stage('Docker Cleanup') {
+            steps {
+                sh '''
+                    echo "========== BEFORE CLEANUP =========="
+            docker system df
+
+            echo "========== REMOVE STOPPED CONTAINERS =========="
+            docker container prune -f
+
+            echo "========== REMOVE UNUSED IMAGES =========="
+            docker image prune -a -f
+
+            echo "========== REMOVE ALL BUILD CACHE =========="
+            docker builder prune -a -f
+
+            echo "========== AFTER CLEANUP =========="
+            docker system df
+
+            echo "========== DISK USAGE =========="
+            df -h
+            '''
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+
+                def buildStatus = currentBuild.currentResult
+
+                def buildCauses = currentBuild.getBuildCauses(
+                    'hudson.model.Cause$UserIdCause'
+                )
+
+                def buildUser = buildCauses ?
+                    (buildCauses[0].userId ?: 'Github User') :
+                    'Github User'
+
+                emailext(
+                    subject: "Pipeline ${buildStatus}: ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+
+                    body: """
+                        <p>This is a Jenkins HOTSTAR CICD pipeline status.</p>
+
+                        <p>Project: ${env.JOB_NAME}</p>
+
+                        <p>Build Number: ${env.BUILD_NUMBER}</p>
+
+                        <p>Build Status: ${buildStatus}</p>
+
+                        <p>Started by: ${buildUser}</p>
+
+                        <p>Build URL:
+                            <a href="${env.BUILD_URL}">
+                                ${env.BUILD_URL}
+                            </a>
+                        </p>
+                    """,
+
+                    to: 'rutvikgalale16@gmail.com',
+
+                    from: 'rutvikgalale@gmail.com',
+
+                    replyTo: 'rutvikgalale@gmail.com',
+
+                    mimeType: 'text/html',
+
+                    attachmentsPattern: 'trivyfs.txt,trivyimage.txt'
+                )
+            }
+        }
+    }
+}
